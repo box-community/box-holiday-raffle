@@ -23,9 +23,9 @@ async function boxFetch(path:string, init:RequestInit={}) {
 export type Entry = {id:string; name:string; image:string};
 
 function raffleFolderId() {
-  const folderId = process.env.BOX_FOLDER_ID;
-  if (!folderId || !/^\d+$/.test(folderId) || folderId === '0') {
-    throw new Error('Set BOX_FOLDER_ID to a dedicated Box raffle folder.');
+  const folderId = process.env.BOX_FOLDER_ID?.trim() || '0';
+  if (!/^\d+$/.test(folderId)) {
+    throw new Error('BOX_FOLDER_ID must be a numeric Box folder ID.');
   }
   return folderId;
 }
