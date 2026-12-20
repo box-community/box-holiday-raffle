@@ -3,7 +3,7 @@
 import { Mark } from './mark';
 import Script from 'next/script';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { UploadSession } from '@/lib/box';
 
 const uploaderAssets = 'https://cdn01.boxcdn.net/platform/elements/23.0.0/en-US';
@@ -57,13 +57,14 @@ export default function Home() {
   const finalizing = useRef(false);
   const uploadSession = useRef<UploadSession | null>(null);
   const nameInput = useRef<HTMLInputElement>(null);
-  const opening = useRef(false);
+  const running = useRef(false);
+  const queue = useRef<File[]>([]);
+  const savedFileId = useRef<string | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [ready, setReady] = useState(false);
-  const [uploading, setUploading] = useState(false);
   const [name, setName] = useState('');
-  const [file, setFile] = useState<ReturnType<typeof uploadedFile>>(null);
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<{ index: number; total: number; filename: string } | null>(null);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -94,7 +95,7 @@ export default function Home() {
     uploader.current?.removeAllListeners();
     uploader.current?.hide();
     uploader.current = null;
-    setUploading(false);
+
   }
 
   async function discardPhoto() {
@@ -108,7 +109,7 @@ export default function Home() {
       uploadSession.current = null;
     }
     closeUploader();
-    setFile(null);
+    savedFileId.current = null;
   }
 
   async function cancelUpload() {
@@ -116,41 +117,11 @@ export default function Home() {
     setError('');
     try {
       await discardPhoto();
+      queue.current = [];
+      setProgress(null);
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Could not close the uploader.');
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function finishEntry(photo: { id: string; name: string }) {
-    if (finalizing.current || !uploadSession.current) return;
-    const guestName = nameInput.current?.value.trim();
-    if (!guestName) {
-      setError('Enter your full name to finish your entry.');
-      nameInput.current?.focus();
-      return;
-    }
-    finalizing.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      const response = await fetch('/api/photos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...uploadSession.current, name: guestName, fileId: photo.id }),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        if (data.chooseAgain) await discardPhoto();
-        throw new Error(data.error);
-      }
-      uploadSession.current = null;
-      router.push('/thanks');
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Something went wrong. Please try again.');
-    } finally {
-      finalizing.current = false;
       setBusy(false);
     }
   }
@@ -171,21 +142,13 @@ export default function Home() {
 
     const widget = new Box.ContentUploader();
     uploader.current = widget;
-    widget.addListener('upload', data => {
-      setUploading(false);
-      const photo = uploadedFile(data);
-      if (photo) {
-        setFile(photo);
-        void finishEntry(photo);
-      } else {
-        setError('We could not read the uploaded photo. Please try again.');
-      }
-    });
-    widget.addListener('error', data => {
-      setUploading(false);
-      setError(uploadErrorMessage(data));
-    });
-    try {
+    return new Promise<string>((resolve, reject) => {
+      widget.addListener('upload', data => {
+        const photo = uploadedFile(data);
+        if (photo) resolve(photo.id);
+        else reject(new Error('Could not read the uploaded photo. Please retry.'));
+      });
+      widget.addListener('error', data => reject(new Error(uploadErrorMessage(data))));
       widget.show(folderId, token, {
         container: '#box-photo-uploader',
         fileLimit: 1,
@@ -194,37 +157,61 @@ export default function Home() {
         overwrite: false,
         onClose: null,
       });
-    } catch (error) {
-      await discardPhoto();
-      throw error;
-    }
+    });
   }
 
-  async function uploadPhoto(selected?: File) {
-    if (!selected || opening.current) return;
-    if (!/\.(jpe?g|png|webp|gif)$/i.test(selected.name)) {
-      setError('Choose a JPG, PNG, WebP, or GIF photo.');
-      return;
+  async function uploadBatch(selected?: File[]) {
+    if (running.current || !name.trim()) return;
+    if (selected) {
+      if (!selected.length) return;
+      const invalid = selected.find(file => !/\.(jpe?g|png|webp|gif)$/i.test(file.name));
+      if (invalid) {
+        setError(`Choose JPG, PNG, WebP, or GIF photos. ${invalid.name} is unsupported.`);
+        return;
+      }
+      queue.current = selected;
     }
-
-    opening.current = true;
+    const total = selected?.length ?? progress?.total ?? queue.current.length;
+    running.current = true;
+    setBusy(true);
     setError('');
-    setUploading(true);
     try {
-      if (uploadSession.current) await discardPhoto();
-      setUploading(true);
-      await openUploader(selected);
-    } catch (error) {
-      setUploading(false);
-      setError(error instanceof Error ? error.message : 'Could not upload the photo.');
-    } finally {
-      opening.current = false;
-    }
-  }
+      while (queue.current.length && nameInput.current?.isConnected) {
+        const current = queue.current[0];
+        setProgress({ index: total - queue.current.length + 1, total, filename: current.name });
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (file) void finishEntry(file);
+        // Each photo owns a temporary folder. Finalizing one cannot delete another.
+        if (!savedFileId.current) {
+          if (uploadSession.current) await discardPhoto();
+          const id = await openUploader(current);
+          if (!id) return;
+          savedFileId.current = id;
+        }
+        finalizing.current = true;
+        const response = await fetch('/api/photos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...uploadSession.current, fileId: savedFileId.current, name: name.trim() }),
+        });
+        if (!response.ok) {
+          const data = await response.json();
+          throw new Error(data.error || 'Could not save this entry.');
+        }
+        uploadSession.current = null;
+        savedFileId.current = null;
+        finalizing.current = false;
+        queue.current.shift();
+        closeUploader();
+      }
+      if (!queue.current.length && nameInput.current?.isConnected) router.push('/thanks');
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Please try again.';
+      setError(`Could not finish ${queue.current[0]?.name ?? 'this photo'}. ${reason}`);
+    } finally {
+      finalizing.current = false;
+      running.current = false;
+      setBusy(false);
+    }
   }
 
   return (
@@ -243,15 +230,15 @@ export default function Home() {
       </section>
       <section className="form-card">
         <h2>Enter the raffle</h2>
-        <p className="muted">Add your name and a favorite photo. JPG, PNG, WebP and GIF are supported.</p>
-        <form onSubmit={submit}>
+        <p className="muted">Choose one or more photos. Each photo is a raffle entry. JPG, PNG, WebP and GIF are supported.</p>
+        <form onSubmit={event => event.preventDefault()}>
           <label htmlFor="name">Your full name</label>
           <input
             ref={nameInput}
             id="name"
             value={name}
             onChange={event => setName(event.target.value)}
-            readOnly={busy}
+            readOnly={busy || !!progress}
             autoComplete="name"
             maxLength={100}
             required
@@ -259,31 +246,29 @@ export default function Home() {
           <input
             ref={picker}
             type="file"
+            multiple
             hidden
             accept="image/*"
             onChange={event => {
-              const selected = event.target.files?.[0];
+              const selected = Array.from(event.target.files ?? []);
               event.target.value = '';
-              void uploadPhoto(selected);
+              void uploadBatch(selected);
             }}
           />
-          {!file && (
-            <button className="submit" type="button" disabled={!name.trim() || !ready || busy || uploading}
-              onClick={() => picker.current?.click()}>
-              {uploading ? 'Uploading photo…' : 'Upload Photo'}
-            </button>
-          )}
-          {file && <p className="uploaded-photo" role="status">Uploaded: {file.name}</p>}
-          {file && (
-            <button className="submit" disabled={busy}>
-              {busy ? 'Saving your entry…' : 'Enter the raffle'}
-            </button>
+          <button className="submit" type="button" disabled={!name.trim() || !ready || busy}
+            onClick={() => progress ? void uploadBatch() : picker.current?.click()}>
+            {busy ? 'Saving photos…' : progress ? 'Retry remaining photos' : 'Upload Photos'}
+          </button>
+          {progress && (
+            <p className="uploaded-photo" role="status">
+              Photo {progress.index} of {progress.total}: {progress.filename}
+            </p>
           )}
         </form>
         <div id="box-photo-uploader" hidden />
-        {file && (
-          <button type="button" className="upload-reset" onClick={cancelUpload} disabled={busy}>
-            Remove photo
+        {progress && !busy && error && (
+          <button type="button" className="upload-reset" onClick={cancelUpload}>
+            Discard remaining photos
           </button>
         )}
         {error && <p className="error" role="alert">{error}</p>}

@@ -114,3 +114,26 @@ footer { margin-top: auto; padding-top: 28px; color: #635b47; }
 .empty-frame p { margin: 6px 0; font: 600 23px/1.1 var(--hand); }
 .winner-photo img { display: block; width: 100%; height: clamp(180px, 40svh, 340px); object-fit: contain; background: #e5dfd2; }
 .winner .eyebrow { margin-top: 18px; }
+
+.gallery-card { width: 100%; }
+.raffle-gallery {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 94px), 1fr));
+  align-content: start;
+  gap: 10px;
+  list-style: none;
+  max-height: 54svh;
+  overflow-y: auto;
+  margin: 18px 0 0;
+  padding: 5px;
+}
+.raffle-gallery li { min-width: 0; padding: 4px; border-radius: 3px; background: var(--cream); color: var(--pine); }
+.raffle-gallery .highlighted { outline: 3px solid var(--gold); background: var(--gold); }
+.raffle-gallery img { width: 100%; display: block; aspect-ratio: 1; object-fit: cover; }
+.raffle-gallery span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px; font-size: 12px; }
+.raffle-winner { margin: 18px 0; }
+.raffle-winner figcaption { font: 600 26px var(--serif); margin-bottom: 8px; overflow-wrap: anywhere; }
+.raffle-winner figcaption span { color: var(--gold); font-family: var(--hand); }
+.raffle-winner img { display: block; width: 100%; height: clamp(180px, 35svh, 360px); object-fit: contain; background: var(--pine-dark); }
+.gallery-refresh { margin-inline: auto; }

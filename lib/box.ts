@@ -33,7 +33,7 @@ async function boxFetch(path:string, init:RequestInit={}) {
   if (!response.ok) throw new Error(`Box request failed (${response.status}).`);
   return response;
 }
-export type Entry = {id:string; name:string; image:string};
+export type Entry = { id: string; name: string };
 
 function raffleFolderId() {
   const folderId = process.env.BOX_FOLDER_ID?.trim() || '0';
@@ -121,7 +121,6 @@ export async function createUploadToken() {
 
 const photoExtension = /\.(jpe?g|png|webp|gif)$/i;
 const raffleMetadataPath = (id: string) => `/files/${id}/metadata/global/properties`;
-const legacyMetadataPath = (id: string) => `/files/${id}/metadata/enterprise/raffle`;
 
 async function readMetadata(path: string) {
   const response = await fetch(`${api}${path}`, {
@@ -192,26 +191,91 @@ async function saveUploaderName(fileId: string, name: string) {
   throw new Error(`Box metadata creation failed (${metadata.status}).`);
 }
 
-export async function randomEntry():Promise<Entry|null> {
-  const folder=raffleFolderId();
-  const r=await boxFetch(`/folders/${folder}/items?fields=id,name,type,thumbnail_url&limit=1000&sort=date&direction=DESC`);
-  const data=await r.json();
-  const images=(data.entries||[]).filter((f:any)=>f.type==='file' && photoExtension.test(f.name));
-  while (images.length) {
-    const [file] = images.splice(Math.floor(Math.random() * images.length), 1);
-    const properties = await readMetadata(raffleMetadataPath(file.id));
-    const name = properties?.raffle_uploader_name
-      || (await readMetadata(legacyMetadataPath(file.id)))?.uploader_name;
-    if (!name) continue;
+type GalleryFile = {
+  id: string;
+  name: string;
+  type: string;
+  parent?: { id: string };
+  metadata?: Record<string, Record<string, Record<string, unknown>>>;
+};
 
-    const download = await fetch(`${api}/files/${file.id}/content`, {
-      cache: 'no-store',
-      redirect: 'manual',
-      headers: { Authorization: `Bearer ${await accessToken()}` },
-    });
-    const image = download.headers.get('location');
-    if (download.status !== 302 || !image) throw new Error('Box did not return a photo URL.');
-    return { id: file.id, name, image };
+function galleryFields() {
+  return `id,type,name,parent,metadata.global.properties,metadata.enterprise_${process.env.BOX_ENTERPRISE_ID?.trim()}.raffle`;
+}
+
+function galleryEntry(file: GalleryFile): Entry | null {
+  if (file.type !== 'file' || !photoExtension.test(file.name) || file.parent?.id !== raffleFolderId()) return null;
+  const legacy = file.metadata?.[`enterprise_${process.env.BOX_ENTERPRISE_ID?.trim()}`]?.raffle;
+  const name = file.metadata?.global?.properties?.raffle_uploader_name || legacy?.uploader_name;
+  return typeof name === 'string' && name.trim() ? { id: file.id, name } : null;
+}
+
+// Share the folder listing with image requests handled by this server instance.
+let listedEntries: { folder: string; expires: number; ids: Set<string> } | undefined;
+
+export async function galleryEntries(): Promise<Entry[]> {
+  const entries: Entry[] = [];
+  const query = new URLSearchParams({ fields: galleryFields(), usemarker: 'true', limit: '1000' });
+  let marker: string | null;
+  do {
+    const response = await boxFetch(`/folders/${raffleFolderId()}/items?${query}`);
+    const page = await response.json() as { entries: GalleryFile[]; next_marker: string | null };
+    for (const file of page.entries) {
+      const entry = galleryEntry(file);
+      if (entry) entries.push(entry);
+    }
+    marker = page.next_marker;
+    if (marker) query.set('marker', marker);
+  } while (marker);
+  listedEntries = {
+    folder: raffleFolderId(),
+    expires: Date.now() + 60_000,
+    ids: new Set(entries.map(entry => entry.id)),
+  };
+  return entries;
+}
+
+export async function galleryPhoto(id: string, fullSize: boolean) {
+  const headers = { Authorization: `Bearer ${await accessToken()}` };
+  const base = `${api}/files/${id}`;
+  const recentlyListed = listedEntries && listedEntries.expires > Date.now()
+    && listedEntries.folder === raffleFolderId() && listedEntries.ids.has(id);
+  if (!recentlyListed || fullSize) {
+    const info = await fetch(`${base}?fields=${galleryFields()}`, { headers, cache: 'no-store' });
+    if (info.status === 404 || (info.ok && !galleryEntry(await info.json()))) {
+      return new Response(null, { status: 404 });
+    }
+    if (!info.ok) throw new Error(`Box file lookup failed (${info.status}).`);
   }
-  return null;
+  if (!fullSize) {
+    const thumbnailUrl = `${base}/thumbnail.png?min_width=256&min_height=256&max_width=256&max_height=256`;
+    // A new preview can return 202 before Box has finished generating it.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const thumb = await fetch(thumbnailUrl, { headers, cache: 'no-store' });
+      if (thumb.status === 202 && attempt === 0) {
+        const delay = Number(thumb.headers.get('retry-after') ?? 1);
+        if (!Number.isFinite(delay) || delay > 2) break;
+        await new Promise(resolve => setTimeout(resolve, Math.max(0.25, delay) * 1000));
+        continue;
+      }
+      if (thumb.status !== 200) break;
+      // Box may serve a valid thumbnail as application/octet-stream.
+      const bytes = Buffer.from(await thumb.arrayBuffer());
+      const png = bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a';
+      const jpeg = bytes.subarray(0, 3).toString('hex') === 'ffd8ff';
+      if (png || jpeg) {
+        return new Response(bytes, { headers: {
+          'Content-Type': png ? 'image/png' : 'image/jpeg',
+          'Cache-Control': 'private, max-age=3600',
+          'X-Content-Type-Options': 'nosniff',
+        } });
+      }
+      break;
+    }
+  }
+  // Box can still be generating the thumbnail for a recent entry.
+  const download = await fetch(`${base}/content`, { headers, redirect: 'manual', cache: 'no-store' });
+  const location = download.headers.get('location');
+  if (download.status !== 302 || !location) throw new Error('Box photo is unavailable.');
+  return new Response(null, { status: 302, headers: { Location: location, 'Cache-Control': 'no-store' } });
 }
